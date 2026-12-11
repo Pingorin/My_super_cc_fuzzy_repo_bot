@@ -7,11 +7,11 @@ id_pattern = re.compile(r'^-?\d+$')
 # --- MANDATORY VARIABLES ---
 API_ID = int(os.environ.get("API_ID", "20638104")) 
 API_HASH = os.environ.get("API_HASH", "6c884690ca85d39a4c5ad7c15b194e42")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "8504476517:AAHfyOVpPuWyWtgh-mY4Uh6zIoSK7J1CbkI")
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "9187011364:AAE8ESnrg4fUZ4u8jbnqEiwO8RpEYgkGZQI")
 
 # 🔥 NAYA FEATURE: Redirect Search Results to Another Bot (Bot B)
 # Yahan Bot B (File Store Bot) ka username daalein bina '@' lagaye. E.g., "MyMovieFileBot"
-FILE_STORE_BOT = os.environ.get("FILE_STORE_BOT", "File_Store_Mov_bot")
+FILE_STORE_BOT = os.environ.get("FILE_STORE_BOT", "File_Store_Mov_2_bot")
 
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "9e1353ccc623e71f80262309cda5cdfb") # Default Test Key
 

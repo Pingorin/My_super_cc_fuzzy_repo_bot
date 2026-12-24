@@ -133,7 +133,9 @@ async def send_shortener_alert(client, chat_id, site_domain):
 
 async def get_active_shorteners(chat_id):
     group_settings = await db.get_group_settings(chat_id)
-    if group_settings:
+
+    # Group ke apne shorteners tabhi lagenge jab group settings me Shortlink ON ho
+    if group_settings and group_settings.get('is_shortlink_active', True):
         group_shorteners = group_settings.get('shorteners', {})
         active = {}
         if group_shorteners.get('1'): active['1'] = group_shorteners['1']
@@ -141,6 +143,11 @@ async def get_active_shorteners(chat_id):
         if group_shorteners.get('3'): active['3'] = group_shorteners['3']
         if active: return active
 
+    # 🚫 Sirf tabhi bypass hoga jab Owner ne /off_verify chalaya ho
+    if await db.is_group_verify_disabled(chat_id):
+        return {}
+
+    # Warna info.py wale Global Shorteners hamesha lagenge
     default_shorteners = {}
     if info.SHORTLINK_URL_1 and info.SHORTLINK_API_1: default_shorteners['1'] = {'site': info.SHORTLINK_URL_1, 'api': info.SHORTLINK_API_1}
     if info.SHORTLINK_URL_2 and info.SHORTLINK_API_2: default_shorteners['2'] = {'site': info.SHORTLINK_URL_2, 'api': info.SHORTLINK_API_2}
@@ -183,10 +190,6 @@ async def check_verification(client, user_id, chat_id, link_id, message_obj):
         return True 
 
     group_settings = await db.get_group_settings(chat_id)
-    
-    # 🔥 FIX: Agar Settings me Shortlink Disable hai, toh yahi se aage jane do (Bypass)
-    if group_settings and group_settings.get('is_shortlink_active', True) == False:
-        return True
 
     try:
         if group_settings and group_settings.get('admin_free_access', False):
@@ -203,9 +206,12 @@ async def check_verification(client, user_id, chat_id, link_id, message_obj):
 
     mode = group_settings.get('shortener_mode', 'dynamic') if group_settings else 'dynamic'
     active_slots = await get_active_shorteners(chat_id)
+    if not active_slots:
+        return True
+
     current_time = time.time()
     
-    howto_url = group_settings.get('howto_url')
+    howto_url = group_settings.get('howto_url') if group_settings else None
 
     if mode == 'together':
         buttons = []
@@ -569,10 +575,10 @@ async def start_handler(client, message):
             
             try:
                 group_settings = await db.get_group_settings(verify_chatid)
-                shorteners = group_settings.get('shorteners', {})
+                shorteners = group_settings.get('shorteners', {}) if group_settings else {}
                 site_domain = None
                 
-                if str(level) in shorteners:
+                if group_settings and group_settings.get('is_shortlink_active', True) and str(level) in shorteners:
                     site_domain = shorteners[str(level)]['site']
                 
                 if not site_domain:
@@ -1551,7 +1557,7 @@ async def get_grp_link_handler(client, query):
 @Client.on_message(filters.command("addpremium") & filters.user(ADMINS))
 async def add_premium_cmd(client, message):
     if len(message.command) != 3:
-        return await message.reply("⚠️️ **Sahi syntax:** `/addpremium [User_ID] [Days]`\n\nExample: `/addpremium 1729007340 365`")
+        return await message.reply("⚠ **Sahi syntax:** `/addpremium [User_ID] [Days]`\n\nExample: `/addpremium 1729007340 365`")
 
     try:
         target_id = int(message.command[1])
@@ -2160,12 +2166,54 @@ async def stop_refresh_handler(client, query):
 # ==============================================================================
 @Client.on_message(filters.command("clearcache") & filters.user(ADMINS))
 async def clear_cache_cmd(client, message):
-    msg = await message.reply("🗑️ **Clearing Database Cache...**\n_Please wait..._")
+    msg = await message.reply("🗑️ **Clearing RAM & Database Cache...**\n_Please wait..._")
     try:
-        # Dono cache collections ko khali kar dega
+        # ✅ RAM Dual-Key Query Cache + MongoDB Cache dono clear honge
+        Media.clear_query_cache()
         await Media.temp_searches.delete_many({})
         await Media.search_cache.delete_many({})
         
-        await msg.edit("✅ **Cache Cleared Successfully!**\n\nAb 'Toxic 2026' search karke dekhein, bot ekdum naya aur fresh logic use karega.")
+        await msg.edit("✅ **Cache Cleared Successfully!**\n\nAb koi bhi movie search karke dekhein, bot ekdum naya aur fresh logic use karega.")
     except Exception as e:
         await msg.edit(f"❌ **Error:** {e}")
+
+# ==============================================================================
+# 🚫 ADMIN COMMAND: GLOBAL SHORTENER OFF / ON (PER GROUP)
+# ==============================================================================
+@Client.on_message(filters.command("off_verify") & filters.user(ADMINS))
+async def off_verify_cmd(client, message):
+    if len(message.command) >= 2:
+        try:
+            chat_id = int(message.command[1])
+        except ValueError:
+            return await message.reply("❌ Sahi numeric Group Chat ID daalein (example: `/off_verify -1001234567890`).")
+    elif message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
+        chat_id = message.chat.id
+    else:
+        return await message.reply("⚠️ **Usage:** `/off_verify -1001234567890`")
+
+    await db.disable_group_verify(chat_id)
+    await message.reply(f"✅ Group `{chat_id}` ke liye `info.py` wala Global Shortener **OFF** kar diya gaya hai.")
+
+@Client.on_message(filters.command("on_verify") & filters.user(ADMINS))
+async def on_verify_cmd(client, message):
+    if len(message.command) >= 2:
+        try:
+            chat_id = int(message.command[1])
+        except ValueError:
+            return await message.reply("❌ Sahi numeric Group Chat ID daalein (example: `/on_verify -1001234567890`).")
+    elif message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]:
+        chat_id = message.chat.id
+    else:
+        return await message.reply("⚠️ **Usage:** `/on_verify -1001234567890`")
+
+    await db.enable_group_verify(chat_id)
+    await message.reply(f"✅ Group `{chat_id}` ke liye `info.py` wala Global Shortener wapas **ON** kar diya gaya hai.")
+
+@Client.on_message(filters.command("verify_off_list") & filters.user(ADMINS))
+async def verify_off_list_cmd(client, message):
+    chats = await db.get_verify_disabled_groups()
+    if not chats:
+        return await message.reply("ℹ️ Abhi kisi bhi group ka Global Shortener OFF nahi hai.")
+    text = "📋 **Global Shortener OFF Groups:**\n\n" + "\n".join(f"• `{cid}`" for cid in chats)
+    await message.reply(text)

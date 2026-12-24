@@ -28,9 +28,9 @@ logger = logging.getLogger(__name__)
 REACTIONS = ["👍", "❤️", "🔥", "🥰", "👏", "😁", "🎉", "🤩"]
 DELETE_IMG = "https://graph.org/file/4d61886e61dfa37a25945.jpg" 
 
-# ✅ REGEX OPTIMIZATION
+# ✅ REGEX OPTIMIZATION (Language & Quality words kept for Tier 6 scoring)
 URL_REGEX = re.compile(r"(https?://|www\.|t\.me/|@\w+)")
-CLEAN_REGEX = re.compile(r"\b(please|pls|plz|ples|send(\s+me)?|give|gib|find|chahiye|movie|new|latest|full\s+movie|file|link|hello|hi|bro|bhai|sir|bruh|hindi|tamil|malayalam|eng|with\s+subtitles|hd)\b", re.IGNORECASE)
+CLEAN_REGEX = re.compile(r"\b(please|pls|plz|ples|send(\s+me)?|give|gib|find|chahiye|movie|new|latest|full\s+movie|file|link|hello|hi|bro|bhai|sir|bruh|with\s+subtitles)\b", re.IGNORECASE)
 WHITESPACE_REGEX = re.compile(r"\s+")
 
 # ✅ SPAM CONTROL
@@ -113,27 +113,18 @@ async def auto_filter(client, message):
         start_time = time.time()
         
         # ==================================================================
-        # 🔥 SMART CACHING (CPU SAVER)
+        # 🔥 SMART SEARCH (Dual-Key RAM Cache handled inside MediaDB)
         # ==================================================================
         task_settings = db.get_group_settings(message.chat.id)
-        task_cache = Media.temp_searches.find_one({"query": query}) 
+        task_files = Media.get_search_results(query, sort="relevance")
         
-        group_settings, cached_result = await asyncio.gather(task_settings, task_cache)
+        group_settings, files = await asyncio.gather(task_settings, task_files)
         
         # 🔥 FIX: Safeguard against NoneType error if group settings don't exist
         group_settings = group_settings or {} 
-
-        if cached_result and cached_result.get("files"):
-            files = cached_result["files"]
-        else:
-            files = await Media.get_search_results(query, sort="relevance")
         # ==================================================================
         
         if not files: return
-
-        # 🔥 VIDEO FIRST SORTING LOGIC 🔥
-        # Video files top par aayengi aur Documents (jaise ZIP, RAR) unke niche aayenge
-        files.sort(key=lambda x: 0 if x.get('file_type', 'document').lower() == 'video' else 1)
 
         if not temp.U_NAME:
             try: temp.U_NAME = (await client.get_me()).username

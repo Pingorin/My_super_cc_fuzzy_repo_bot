@@ -4,6 +4,7 @@ import datetime
 import uuid
 import html  
 import asyncio
+from cachetools import TTLCache
 from motor.motor_asyncio import AsyncIOMotorClient
 from pymongo.errors import BulkWriteError, OperationFailure
 from pymongo import ReturnDocument, UpdateOne 
@@ -62,6 +63,14 @@ class MediaDB:
             self.search_col3 = self.db3.files_search
         else:
             self.db3 = None
+
+        # ✅ Dual-Key RAM Query Cache (~5-10 MB RAM max)
+        self.exact_query_cache = TTLCache(maxsize=500, ttl=3600)  # Exact match: 1 hour
+        self.fuzzy_query_cache = TTLCache(maxsize=200, ttl=300)   # Partial/Fuzzy: 5 min
+
+    def clear_query_cache(self):
+        self.exact_query_cache.clear()
+        self.fuzzy_query_cache.clear()
 
     async def ensure_indexes(self):
         try:
@@ -414,6 +423,10 @@ class MediaDB:
             if update_ops_search[3]:
                 try: await self.search_col3.bulk_write(update_ops_search[3], ordered=False)
                 except Exception: pass
+
+        # ✅ Nayi file index hote hi RAM query cache auto-refresh (Buttons expire nahi honge)
+        if saved_count > 0:
+            self.clear_query_cache()
                 
         return saved_count, pre_duplicate_count
 
@@ -478,7 +491,11 @@ class MediaDB:
         if not query or not query.strip(): return []
 
         raw_query = query.strip().lower()
-        raw_query = re.sub(r"[^\w\s]", " ", raw_query) 
+        raw_query = re.sub(r"[^\w\s]", " ", raw_query)
+
+        # ✅ Season/Episode normalization (season 1 -> s01, episode 6 -> e06)
+        raw_query = re.sub(r"(?i)\b(?:season|s)\s*(\d+)\b", lambda m: f"s{int(m.group(1)):02d}", raw_query)
+        raw_query = re.sub(r"(?i)\b(?:episode|ep|e)\s*(\d+)\b", lambda m: f"e{int(m.group(1)):02d}", raw_query)
         
         roman_map = {r'ii': '2', r'iii': '3', r'iv': '4', r'vi': '6', r'vii': '7', r'viii': '8', r'ix': '9'}
         for roman, digit in roman_map.items(): raw_query = re.sub(rf"(?i)\b{roman}\b", digit, raw_query)
@@ -504,6 +521,23 @@ class MediaDB:
         all_query_words = search_query_full.split()
         search_core_words = [w for w in all_query_words if w not in meta_keywords and w not in stop_words and not re.match(r"^(19|20)\d{2}$", w)]
         if not search_core_words: search_core_words = all_query_words
+
+        # ✅ DUAL-KEY RAM CACHE CHECK (Default unfiltered searches only)
+        is_default_search = (
+            (not file_type or file_type == "none") and
+            (not lang or lang == "none") and
+            (not quality or quality == "none") and
+            (not year or year == "none") and
+            (not size_range or size_range == "none") and
+            (sort == "relevance" or not sort)
+        )
+        cache_key = search_query_full
+
+        if is_default_search:
+            if cache_key in self.exact_query_cache:
+                return list(self.exact_query_cache[cache_key])
+            if cache_key in self.fuzzy_query_cache:
+                return list(self.fuzzy_query_cache[cache_key])
 
         def get_expanded_query(w):
             if w.isdigit(): return f"{w} 0{w} s{w} s0{w} e{w} e0{w} pt{w} part{w} vol{w}"
@@ -587,13 +621,16 @@ class MediaDB:
             
             pipeline.append({"$limit": 300}) 
             
-            async def fetch_db(col, pipe):
-                try: return await col.aggregate(pipe).to_list(length=300)
-                except Exception: return []
+            async def fetch_db(col, pipe, db_label):
+                try:
+                    return await col.aggregate(pipe).to_list(length=300)
+                except Exception as err:
+                    logger.error(f"❌ Atlas Search Error ({db_label} - {col.database.name}): {err}")
+                    return []
             
-            tasks = [fetch_db(self.search_col1, pipeline)]
-            if self.has_db2: tasks.append(fetch_db(self.search_col2, pipeline))
-            if self.has_db3: tasks.append(fetch_db(self.search_col3, pipeline))
+            tasks = [fetch_db(self.search_col1, pipeline, "DB1")]
+            if self.has_db2: tasks.append(fetch_db(self.search_col2, pipeline, "DB2"))
+            if self.has_db3: tasks.append(fetch_db(self.search_col3, pipeline, "DB3"))
             
             all_res = await asyncio.gather(*tasks)
             for res in all_res:
@@ -787,6 +824,10 @@ class MediaDB:
                 # =========================================================
                 # 🏆 TIER 7: TIE-BREAKERS
                 # =========================================================
+                # ✅ Safe Video Priority (Sirf same-level results mein video upar rahegi)
+                if str(x.get('file_type', 'document')).lower() == 'video':
+                    score += 500
+
                 raw_size = x.get('file_size') or 0
                 size_mb = raw_size / (1024 * 1024)
                 if size_mb > 0 and size_mb < 20: 
@@ -805,7 +846,38 @@ class MediaDB:
         elif sort == "large": files.sort(key=lambda x: x.get('file_size', 0), reverse=True)
         elif sort == "small": files.sort(key=lambda x: x.get('file_size', 0))
 
-        return files[:100]
+        final_list = files[:100]
+
+        # ✅ DUAL-KEY RAM CACHE SAVE
+        if is_default_search and final_list:
+            top_file = final_list[0]
+            top_text = (
+                f"{top_file.get('file_name', '')} "
+                f"{top_file.get('search_text', '')} "
+                f"{' '.join(str(y) for y in top_file.get('year', []))}"
+            ).lower()
+            top_text = re.sub(r"[^\w\s]", " ", top_text)
+
+            query_years = [w for w in all_query_words if re.match(r"^(19|20)\d{2}$", w)]
+            required_words = list(search_core_words) + query_years
+
+            all_matched = True
+            for w in required_words:
+                if w.isdigit():
+                    pat = rf"\b(0*{w}|s0*{w}|e0*{w}|part\s*0*{w}|vol\s*0*{w}|pt\s*0*{w})\b"
+                else:
+                    root = w[:-1] if len(w) > 3 and w.endswith('s') else w
+                    pat = rf"\b{re.escape(root)}(?:s|es)?\b"
+                if not re.search(pat, top_text, re.IGNORECASE):
+                    all_matched = False
+                    break
+
+            if all_matched:
+                self.exact_query_cache[cache_key] = final_list
+            else:
+                self.fuzzy_query_cache[cache_key] = final_list
+
+        return final_list
 
     async def total_files_count(self): 
         count = await self.data_col1.count_documents({})
